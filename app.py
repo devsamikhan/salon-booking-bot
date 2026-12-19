@@ -52,7 +52,9 @@ def parse_time(text):
     if ap == "pm" and h < 12: h += 12
     elif ap == "am" and h == 12: h = 0
     elif not ap:
-        if any(w in t for w in ("shaam","sham","raat","evening","night")) and h < 12: h += 12
+        if any(w in t for w in ("subha","subah","morning")):
+            pass  # explicit morning: 9 baje = 9 AM, never evening
+        elif any(w in t for w in ("shaam","sham","raat","evening","night")) and h < 12: h += 12
         elif "dopahar" in t and h < 12: h += 12
         elif h <= 9: h += 12  # salon hours: bare 6/7/8 = evening
     return time(h % 24, mi) if h < 24 else None
@@ -105,7 +107,9 @@ def gemini_answer(question):
     if not key: return None
     prompt = ("You are the booking assistant for this salon. Answer ONLY from this data, "
               "in the customer's language (Roman Urdu/English), max 3 lines. If not in "
-              f"data, say you will confirm with the salon.\nDATA: {json.dumps(SALON)}\n"
+              "data, say you will confirm with the salon. NEVER quote or promise prices, "
+              "slots, discounts, offers or home service — those are handled by the "
+              f"booking system/owner only.\nDATA: {json.dumps(SALON)}\n"
               f"CUSTOMER: {question}")
     req = urllib.request.Request(
         "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -144,6 +148,17 @@ def chat(session_id, message):
             return f"Theek hai, {b['id']} ka naya din aur time bata dein (masalan: kal shaam 6 baje)."
         return "Reschedule ke liye Booking ID bata dein (masalan SS-ABC123)."
 
+    # HANDOFF FIRST (Day 39 fix): discount / home-service / offer intent must
+    # reach the owner even when a service name is present — never let it fall
+    # into the booking flow. Checked before any booking-field extraction so
+    # the session is not polluted either.
+    if any(w in low for w in ("discount", "sasta", "sasti", "saste", "muft",
+                              "free kar", "free milega", "free milay",
+                              "offer", "ghar aa", "ghar par", "ghar aakar",
+                              "home service", "guarantee", "kam kar do",
+                              "kam kar doge", "rate kam")):
+        return HANDOFF
+
     # extract booking fields
     svc = svc_by_alias(low)
     if svc: st["service"] = svc
@@ -169,10 +184,10 @@ def chat(session_id, message):
                 "We are open daily 10 AM–9 PM, Friday from 2 PM. " + SALON["location"] + ".")
     if any(w in low for w in ("price list","services","kya kya","menu")):
         return "\n".join(price_line(s) for s in SALON["services"])
-    if any(w in low for w in ("discount","ghar par","home service","offer")):
-        return HANDOFF
-
-    if wants_booking or st.get("service"):
+    # Booking flow ONLY on clear booking intent (explicit book/appointment,
+    # reschedule, or service+day+time together). A bare service name is a
+    # question, not a booking — it falls through to Gemini/handoff below.
+    if wants_booking:
         if st.get("day") and st.get("time"):
             o, c = hours_for(st["day"])
             if st["time"] < o or st["time"] >= c:
@@ -204,7 +219,7 @@ def chat(session_id, message):
                 f"{b['start']}–{b['end']}, Rs.{b['price']:,}. Booking ID: {b['id']}. "
                 "Cancel/reschedule ke liye ye ID bata dein.")
 
-    if any(w in low for w in ("salam","hello","hi","hey")):
+    if re.search(r"\b(salam|hello|hi|hey)\b", low):
         return (f"Walaikum assalam! {SALON['name']} mein khush amdeed. Price, timing "
                 "poochhein ya booking ke liye naam, service aur time bata dein.")
     return gemini_answer(t) or HANDOFF
