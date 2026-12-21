@@ -8,6 +8,8 @@ import json, os, re, sqlite3, urllib.request, uuid
 from datetime import date, datetime, time, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+from xml.sax.saxutils import escape as xml_escape
 
 ROOT = Path(__file__).parent
 SALON = json.loads((ROOT / "data" / "salon.json").read_text())
@@ -255,6 +257,48 @@ document.querySelectorAll('.chips button').forEach(b=>b.onclick=()=>send(b.textC
 add('Assalam o alaikum! Main Style Studio Salon ka booking assistant hoon. Price poochhein ya booking karein.','bot');
 </script></body></html>"""
 
+# --- WhatsApp provider adapters (Day 41) -----------------------------------
+# Nothing is sent externally unless Meta credentials are present in the
+# environment. Twilio replies ride back as TwiML in the webhook response.
+SEEN_WA_IDS = set()
+
+def parse_meta_messages(data):
+    """Extract inbound text messages from a Meta Cloud API webhook payload.
+    Status-only callbacks (delivered/read) yield an empty list."""
+    out = []
+    for entry in data.get("entry", []) or []:
+        for change in entry.get("changes", []) or []:
+            value = change.get("value", {}) or {}
+            for msg in value.get("messages", []) or []:
+                if msg.get("type") == "text":
+                    out.append({"id": msg.get("id", ""),
+                                "from": msg.get("from", ""),
+                                "text": (msg.get("text") or {}).get("body", "")})
+    return out
+
+def twiml(reply):
+    return ('<?xml version="1.0" encoding="UTF-8"?>'
+            f"<Response><Message>{xml_escape(reply)}</Message></Response>")
+
+def send_meta_text(to, reply):
+    """Send via Meta Graph API only when credentials are configured."""
+    token = os.environ.get("WHATSAPP_TOKEN")
+    phone_id = os.environ.get("WHATSAPP_PHONE_NUMBER_ID")
+    if not (token and phone_id and to):
+        return False
+    version = os.environ.get("WHATSAPP_GRAPH_VERSION", "v21.0")
+    req = urllib.request.Request(
+        f"https://graph.facebook.com/{version}/{phone_id}/messages",
+        data=json.dumps({"messaging_product": "whatsapp", "to": to,
+                         "type": "text", "text": {"body": reply}}).encode(),
+        headers={"Authorization": f"Bearer {token}",
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return 200 <= r.status < 300
+    except Exception:
+        return False
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send_json(self, obj, code=200):
@@ -262,8 +306,23 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body))); self.end_headers()
         self.wfile.write(body)
+    def send_text(self, text, code=200, ctype="text/plain; charset=utf-8"):
+        body = text.encode()
+        self.send_response(code); self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body))); self.end_headers()
+        self.wfile.write(body)
     def do_GET(self):
-        if self.path == "/":
+        parsed = urlparse(self.path)
+        if parsed.path == "/webhook/whatsapp":
+            # Meta webhook verification handshake.
+            q = parse_qs(parsed.query)
+            expected = os.environ.get("WHATSAPP_VERIFY_TOKEN", "")
+            if (q.get("hub.mode", [""])[0] == "subscribe" and expected
+                    and q.get("hub.verify_token", [""])[0] == expected):
+                self.send_text(q.get("hub.challenge", [""])[0])
+            else:
+                self.send_text("forbidden", 403)
+        elif self.path == "/":
             body = PAGE.encode(); self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body))); self.end_headers()
@@ -278,18 +337,39 @@ class H(BaseHTTPRequestHandler):
         else: self.send_json({"error": "not found"}, 404)
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
-        try: data = json.loads(self.rfile.read(n) or b"{}")
+        raw = self.rfile.read(n) or b""
+        ctype = self.headers.get("Content-Type", "")
+        if self.path == "/webhook/whatsapp" and "form-urlencoded" in ctype:
+            # Twilio: form fields in, TwiML reply out.
+            form = {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+            sender = form.get("From", "whatsapp")
+            self.send_text(twiml(chat(sender, form.get("Body", ""))),
+                           ctype="text/xml; charset=utf-8")
+            return
+        try: data = json.loads(raw or b"{}")
         except Exception: data = {}
         if self.path == "/api/chat":
             self.send_json({"reply": chat(data.get("session", "web"),
                                           data.get("message", ""))})
         elif self.path == "/webhook/whatsapp":
-            # WhatsApp-ready skeleton: map provider payload -> chat(), reply shape
-            # only. No external message is sent from here; wire your provider's
-            # send API (with its own credentials) when going live.
-            msg = (data.get("message") or data.get("text") or "")
-            sender = data.get("from") or data.get("session") or "whatsapp"
-            self.send_json({"to": sender, "reply": chat(sender, msg)})
+            if data.get("object") == "whatsapp_business_account":
+                # Meta Cloud API: reply through Graph API when credentials
+                # are configured; otherwise report the reply unsent so a
+                # local test never messages anyone by accident.
+                replies = []
+                for m in parse_meta_messages(data):
+                    if m["id"] and m["id"] in SEEN_WA_IDS:
+                        continue  # Meta retries: never answer twice
+                    if m["id"]:
+                        SEEN_WA_IDS.add(m["id"])
+                    reply = chat(m["from"] or "whatsapp", m["text"])
+                    replies.append({"to": m["from"], "reply": reply,
+                                    "sent": send_meta_text(m["from"], reply)})
+                self.send_json({"ok": True, "replies": replies})
+            else:
+                msg = (data.get("message") or data.get("text") or "")
+                sender = data.get("from") or data.get("session") or "whatsapp"
+                self.send_json({"to": sender, "reply": chat(sender, msg)})
         else: self.send_json({"error": "not found"}, 404)
 
 if __name__ == "__main__":

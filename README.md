@@ -1,50 +1,71 @@
-# ✂️ AI Salon Booking Bot
+# AI Salon Booking Bot
 
-Ek real, working autonomous booking assistant salons ke liye — Roman Urdu + English chat mein price/timing batata hai, booking leta hai, double-booking rokta hai, aur jo baat data mein na ho us par insaan ko handoff karta hai (andaza kabhi nahi lagata).
+A real, working autonomous booking assistant for salons. It answers price and timing questions in Roman Urdu and English, takes bookings through chat, prevents double-booking, and hands off to a human whenever a question falls outside its data — it never invents a price or a promise.
 
-Built by **Sami Ullah Khan** — Generative AI Engineer project week, Day 38 (18 Dec 2026).
+Built by **Sami Ullah Khan** as part of a Generative AI Engineer project week (Days 38–41, December 2026).
 
-## Chalao (koi install nahi, Python 3 stdlib only)
+## Run it (no installation — Python 3 standard library only)
 
 ```bash
 python3 app.py
-# browser mein kholo: http://localhost:8765
+# Open http://localhost:8765 in your browser
 ```
 
-Test: `python3 tests/test_bot.py` (11 tests: price, booking, double-booking block, Jumma timing, handoff, cancel, slot-free)
+Run the tests:
 
-## Kya karta hai
+```bash
+python3 tests/test_bot.py        # booking engine: price, booking, double-booking block,
+                                 # Friday hours, human handoff, cancel, slot release
+python3 tests/test_whatsapp.py   # WhatsApp adapters: Meta verification, message parsing,
+                                 # retry de-duplication, Twilio TwiML
+```
 
-- **Chat UI** — mobile-friendly web chat, quick-reply chips ke saath
-- **Booking flow** — naam + service + din/time, teeno lazmi; jo missing ho wohi poochhta hai
-- **Slot engine** — service duration ke hisaab se overlap check, double-booking impossible; band hours (Jumma 2 PM se pehle) par booking nahi
-- **Bookings database** — SQLite (`bookings.db`), har booking ki ID (SS-XXXXXX)
-- **Cancel / reschedule** — Booking ID se
-- **Human handoff** — discount/home-service/unknown sawal owner ko bhejne ka jawab, price khud se kabhi nahi banata
-- **WhatsApp-ready** — `POST /webhook/whatsapp` skeleton (provider payload → reply); live karne ke liye apne WhatsApp provider ka send API jodo
+## What it does
+
+- **Chat UI** — mobile-friendly web chat with quick-reply chips
+- **Booking flow** — name, service and day/time are all required; the bot asks only for what is missing
+- **Slot engine** — overlap checks based on service duration make double-booking impossible; bookings outside opening hours (for example, before 2 PM on Friday) are refused
+- **Bookings database** — SQLite (`bookings.db`), every booking gets an ID (`SS-XXXXXX`)
+- **Cancel / reschedule** — by booking ID
+- **Human handoff** — discount, home-service and unknown questions are passed to the owner; the bot never makes up a price
+- **WhatsApp-ready** — `POST /webhook/whatsapp` with adapters for both Meta Cloud API (verification handshake, message parsing, retry de-duplication) and Twilio (form payload in, TwiML reply out)
 - **API** — `POST /api/chat`, `GET /api/bookings`, `GET /health`
 
 ## Architecture
 
 ```
-data/salon.json   ← salon ka saara data (services, prices, timings) — naya client = sirf ye file badlo
-app.py            ← booking engine + chat + web server (stdlib only)
-tests/test_bot.py ← end-to-end tests
-bookings.db       ← SQLite, pehli booking par khud banta hai
+data/salon.json         All salon data (services, prices, timings) — a new client means editing only this file
+app.py                  Booking engine + chat + web server (standard library only)
+tests/test_bot.py       End-to-end booking tests
+tests/test_whatsapp.py  WhatsApp adapter tests
+bookings.db             SQLite database, created automatically on the first booking
 ```
 
-**Design faisla:** booking, price aur slot ka kaam deterministic engine karta hai taake bot kabhi ghalat price ya double booking na de. LLM sirf aam sawalon ke liye hai.
+**Design decision:** bookings, prices and slots are handled by a deterministic engine, so the bot can never quote a wrong price or double-book a chair. The LLM is used only for general questions.
 
 ## Optional: Gemini layer
 
 ```bash
-GEMINI_API_KEY=<apni key> python3 app.py
+GEMINI_API_KEY=your_key_here python3 app.py
 ```
 
-Key ho to aam sawalon ke jawab Gemini salon data se deta hai; key na ho to rule-based engine poora kaam karta hai. Key kabhi code mein hardcode mat karo — sirf environment variable.
+When a key is present, general questions are answered by Gemini using the salon data. Without a key, the rule-based engine handles everything on its own. Never hardcode a key in the code — environment variables only.
 
-## Naye salon ke liye
+## WhatsApp (Meta Cloud API)
 
-1. `data/salon.json` mein naam, location, timings aur services/prices badlo
-2. `python3 app.py` chalao
-3. WhatsApp live karna ho to `/webhook/whatsapp` ko provider (Meta Cloud API / Twilio) se jodo
+Replies are sent through the Graph API only when credentials are configured in the environment; without them, nothing is sent externally.
+
+```bash
+WHATSAPP_VERIFY_TOKEN=your_verify_token \
+WHATSAPP_TOKEN=your_access_token \
+WHATSAPP_PHONE_NUMBER_ID=your_phone_number_id \
+python3 app.py
+```
+
+Point your Meta app's webhook at `https://your-host/webhook/whatsapp`. Twilio needs no extra configuration: point the Twilio webhook at the same URL and replies return as TwiML.
+
+## Setting up a new salon
+
+1. Edit `data/salon.json` — name, location, timings, services and prices
+2. Run `python3 app.py`
+3. To go live on WhatsApp, connect `/webhook/whatsapp` to your provider (Meta Cloud API or Twilio)
